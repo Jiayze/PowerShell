@@ -13,6 +13,7 @@ using System.Management.Automation.Runspaces;
 using System.Runtime.CompilerServices;
 using System.Runtime.Serialization;
 using System.Text.RegularExpressions;
+using System.Threading;
 
 using Dbg = System.Management.Automation.Diagnostics;
 
@@ -1359,31 +1360,78 @@ namespace System.Management.Automation
         /// <returns>New or cached Regex.</returns>
         internal static Regex NewRegex(string patternString, RegexOptions options)
         {
-            var subordinateRegexCache = s_regexCache.GetOrAdd(options, s_subordinateRegexCacheCreationDelegate);
-            if (subordinateRegexCache.TryGetValue(patternString, out Regex result))
+            // Even without IgnoreCase, an inline option such as (?i) can depend on the culture.
+            string cultureName = (options & RegexOptions.CultureInvariant) != 0
+                ? string.Empty
+                : CultureInfo.CurrentCulture.Name;
+
+            RegexCache cache = s_regexCache.GetOrAdd(options, static _ => new RegexCache());
+            CultureCache culture = cache.GetCulture(cultureName);
+            if (culture != null && culture.Patterns.TryGetValue(patternString, out Regex result))
             {
                 return result;
             }
-            else
-            {
-                if (subordinateRegexCache.Count > MaxRegexCache)
-                {
-                    // TODO: it would be useful to get a notice (in telemetry?) if the cache is full.
-                    subordinateRegexCache.Clear();
-                }
 
-                var regex = new Regex(patternString, options);
-                return subordinateRegexCache.GetOrAdd(patternString, regex);
+            // Retire all cultures for these options together, including the last-culture
+            // shortcut. Concurrent users of the old cache cannot repopulate the new one.
+            if (cache.Count > MaxRegexCache)
+            {
+                s_regexCache.TryUpdate(options, new RegexCache(), cache);
+                cache = s_regexCache[options];
             }
+
+            var regex = new Regex(patternString, options);
+            return cache.Add(cultureName, patternString, regex);
         }
 
-        private static readonly ConcurrentDictionary<RegexOptions, ConcurrentDictionary<string, Regex>> s_regexCache =
-            new ConcurrentDictionary<RegexOptions, ConcurrentDictionary<string, Regex>>();
-
-        private static readonly Func<RegexOptions, ConcurrentDictionary<string, Regex>> s_subordinateRegexCacheCreationDelegate =
-            key => new ConcurrentDictionary<string, Regex>(StringComparer.Ordinal);
-
+        private static readonly ConcurrentDictionary<RegexOptions, RegexCache> s_regexCache = new();
         private const int MaxRegexCache = 1000;
+
+        private sealed class CultureCache(string name)
+        {
+            internal readonly string Name = name;
+            internal readonly ConcurrentDictionary<string, Regex> Patterns = new(1, 3, StringComparer.Ordinal);
+        }
+
+        private sealed class RegexCache
+        {
+            private readonly ConcurrentDictionary<string, CultureCache> _cultures = new(StringComparer.Ordinal);
+            private volatile CultureCache _lastCulture;
+            private int _count;
+
+            internal int Count => Volatile.Read(ref _count);
+
+            internal CultureCache GetCulture(string cultureName)
+            {
+                // A switch can test many different patterns in the same culture for each line.
+                CultureCache culture = _lastCulture;
+                if (culture?.Name == cultureName)
+                {
+                    return culture;
+                }
+
+                if (_cultures.TryGetValue(cultureName, out culture))
+                {
+                    _lastCulture = culture;
+                }
+
+                return culture;
+            }
+
+            internal Regex Add(string cultureName, string pattern, Regex regex)
+            {
+                CultureCache culture = _cultures.GetOrAdd(cultureName, static name => new CultureCache(name));
+                _lastCulture = culture;
+
+                Regex result = culture.Patterns.GetOrAdd(pattern, regex);
+                if (ReferenceEquals(result, regex))
+                {
+                    Interlocked.Increment(ref _count);
+                }
+
+                return result;
+            }
+        }
 
         /// <summary>
         /// A routine used to advance an enumerator and catch errors that might occur
