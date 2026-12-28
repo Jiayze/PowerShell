@@ -589,6 +589,9 @@ namespace System.Management.Automation.Language
         internal static readonly MethodInfo StringOps_Multiply =
             typeof(StringOps).GetMethod(nameof(StringOps.Multiply), StaticFlags);
 
+        internal static readonly ConstructorInfo SwitchOps_RegexClause_ctor =
+            typeof(SwitchOps.RegexClause).GetConstructor(new Type[] { typeof(string) });
+
         internal static readonly MethodInfo SwitchOps_ConditionSatisfiedRegex =
             typeof(SwitchOps).GetMethod(nameof(SwitchOps.ConditionSatisfiedRegex), StaticFlags);
 
@@ -4418,7 +4421,7 @@ namespace System.Management.Automation.Language
                 temps.Add(skipDefault);
             }
 
-            var switchBodyGenerator = GetSwitchBodyGenerator(switchStatementAst, avs, skipDefault);
+            var switchBodyGenerator = GetSwitchBodyGenerator(switchStatementAst, avs, skipDefault, temps);
 
             if ((switchStatementAst.Flags & SwitchFlags.File) != 0)
             {
@@ -4541,7 +4544,11 @@ namespace System.Management.Automation.Language
             return Expression.Block(temps.Concat(avs.GetTemps()), tryStmt);
         }
 
-        private Action<List<Expression>, Expression> GetSwitchBodyGenerator(SwitchStatementAst switchStatementAst, AutomaticVarSaver avs, ParameterExpression skipDefault)
+        private Action<List<Expression>, Expression> GetSwitchBodyGenerator(
+            SwitchStatementAst switchStatementAst,
+            AutomaticVarSaver avs,
+            ParameterExpression skipDefault,
+            List<ParameterExpression> temps)
         {
             return (exprs, newValue) =>
                    {
@@ -4579,6 +4586,7 @@ namespace System.Management.Automation.Language
                            {
                                SwitchFlags flags = switchStatementAst.Flags;
                                Expression conditionExpr = constValue is Regex || constValue is WildcardPattern
+                                                    || ((flags & SwitchFlags.Regex) != 0 && constValue is string)
                                                     ? (Expression)Expression.Constant(constValue)
                                                     : DynamicExpression.Dynamic(
                                                             PSToStringBinder.Get(),
@@ -4592,6 +4600,17 @@ namespace System.Management.Automation.Language
                                                              s_executionContextParameter);
                                if ((flags & SwitchFlags.Regex) != 0 || constValue is Regex)
                                {
+                                   if ((flags & SwitchFlags.File) != 0 && constValue is string)
+                                   {
+                                       // Keep the last regex for a literal clause local to this file loop.
+                                       // Only construct it if control actually reaches the clause.
+                                       var cachedClause = NewTemp(typeof(SwitchOps.RegexClause), "regexClause");
+                                       temps.Add(cachedClause);
+                                       conditionExpr = Expression.Coalesce(
+                                           cachedClause,
+                                           Expression.Assign(cachedClause, Expression.New(CachedReflectionInfo.SwitchOps_RegexClause_ctor, conditionExpr)));
+                                   }
+
                                    test = Expression.Call(CachedReflectionInfo.SwitchOps_ConditionSatisfiedRegex,
                                        /*caseSensitive=*/ ExpressionCache.Constant((flags & SwitchFlags.CaseSensitive) != 0),
                                        /*condition=*/     conditionExpr,
