@@ -2460,6 +2460,29 @@ namespace System.Management.Automation
             return wildcard.IsMatch(str);
         }
 
+        // The compiler creates one per literal clause per file switch execution. Neither
+        // the compiled script block nor other runspaces retain this mutable state.
+        internal sealed class RegexClause(string pattern)
+        {
+            private string _cultureName;
+            private Regex _regex;
+
+            internal Regex GetRegex(RegexOptions options)
+            {
+                // An earlier clause can change the culture, even on the same input line.
+                string cultureName = CultureInfo.CurrentCulture.Name;
+                if (_cultureName != cultureName)
+                {
+                    _regex = ParserOps.NewRegex(pattern, options);
+                    _cultureName = cultureName;
+                }
+
+                return _regex;
+            }
+
+            public override string ToString() => pattern;
+        }
+
         internal static bool ConditionSatisfiedRegex(bool caseSensitive,
                                                      object condition,
                                                      IScriptExtent errorPosition,
@@ -2472,22 +2495,23 @@ namespace System.Management.Automation
 
             try
             {
-                Match m;
-
-                Regex regex = condition as Regex;
-                // Check if the regex agrees with the switch w.r.t. case sensitivity, if not,
-                // we must build a new regex.
-                if (regex != null && (((regex.Options & RegexOptions.IgnoreCase) != 0) != caseSensitive))
+                Regex regex;
+                if (condition is RegexClause clause)
                 {
-                    m = regex.Match(str);
+                    regex = clause.GetRegex(options);
+                }
+                else if (condition is Regex supplied && (((supplied.Options & RegexOptions.IgnoreCase) != 0) != caseSensitive))
+                {
+                    // A supplied Regex is usable only if its case sensitivity agrees with the switch.
+                    regex = supplied;
                 }
                 else
                 {
-                    pattern = PSObject.ToStringParser(context, condition);
-
+                    pattern = condition as string ?? PSObject.ToStringParser(context, condition);
                     regex = ParserOps.NewRegex(pattern, options);
-                    m = regex.Match(str);
                 }
+
+                Match m = regex.Match(str);
 
                 if (m.Success)
                 {
